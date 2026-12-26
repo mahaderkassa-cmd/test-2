@@ -1,0 +1,174 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Say it, find it: voice search for YouTube</title>
+<style>
+:root{--bg:#eef1f6;--card:#fff;--ink:#14213d;--mute:#56627a;--line:#d5dbe6;--acc:#2447d8;--hi:#ffe27a;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1626;--card:#182238;--ink:#eaf0fc;--mute:#9daaC4;--line:#2d3a57;--acc:#7d9bff;--hi:#6b5600}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1040px;margin:auto;padding:16px;display:grid;gap:14px}
+h1{margin:0;font-size:1.6rem}
+.row{display:flex;gap:8px}input,textarea,button{font:inherit;color:inherit;border:1px solid var(--line);border-radius:10px;background:var(--card);padding:10px 12px}
+input,textarea{width:100%;min-width:0}button{cursor:pointer;white-space:nowrap}.p{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600}
+#player,.frame iframe{width:100%;height:100%}.frame{aspect-ratio:16/9;background:#000;border-radius:14px;overflow:hidden}
+#mic{width:100%;padding:18px;font-size:1.2rem;border-radius:99px}#mic.on{background:#c62f3b;border-color:#c62f3b;color:#fff}
+#status{min-height:1.5em;color:var(--mute);margin:8px 0}
+ol{list-style:none;margin:8px 0;padding:0;max-height:55vh;overflow:auto}
+li button{display:flex;gap:12px;width:100%;text-align:left;white-space:normal;border:0;border-bottom:1px solid var(--line);border-radius:0;background:none}
+li b{color:var(--acc);min-width:3.5em;font-variant-numeric:tabular-nums}li .now{background:var(--card)}
+mark{background:var(--hi);color:inherit}small{color:var(--mute)}
+@media(min-width:820px){main{grid-template-columns:1.2fr 1fr;align-items:start}.wide{grid-column:1/-1}}
+</style></head><body><main>
+<header class="wide"><h1>Say it, find it</h1><small>Speak a phrase and jump to the moment it’s said.</small></header>
+<div class="wide row"><input id="url" placeholder="Paste a YouTube link" aria-label="YouTube link"><button id="load" class="p">Load</button><button id="sample">Try sample</button></div>
+<section><div class="frame"><div id="player"></div></div>
+<p><small id="note"></small></p>
+<div class="row"><button data-o="-5">Times −5s</button><button data-o="5">Times +5s</button><small id="off"></small></div>
+<details id="tbox"><summary>Add or replace transcript</summary>
+<p><small>On YouTube, open the video’s description, tap “Show transcript”, copy it all and paste it here. SRT and VTT files work too.</small></p>
+<textarea id="text" rows="6" placeholder="0:00 first line&#10;0:07 next line"></textarea>
+<div class="row"><button id="use" class="p">Use transcript</button><input type="file" id="file" accept=".srt,.vtt,.txt"></div></details></section>
+<section><button id="mic" class="p">🎤 Tap and speak</button><p id="status" role="status"></p>
+<div class="row"><input id="q" type="search" placeholder="Or type words to find" aria-label="Search words"><button id="go">Search</button></div>
+<label><small><input type="checkbox" id="auto" checked style="width:auto"> Jump to the best match automatically</small></label>
+<ol id="list"></ol></section>
+</main>
+<script>
+const $=id=>document.getElementById(id), say=t=>$('status').textContent=t;
+const SID='WZyRbnpGyzQ';
+// Public-domain speech (JFK, 1962). Start times are hand estimates.
+const SAMPLE=`0:05 President Pitzer, Mr. Vice President, Governor, Congressman Thomas
+1:05 We meet at a college noted for knowledge, in a city noted for progress
+1:20 in a State noted for strength, and we stand in need of all three
+1:35 for we meet in an hour of change and challenge
+3:00 No man can fully grasp how far and how fast we have come
+5:40 The exploration of space will go ahead, whether we join in it or not
+7:20 We set sail on this new sea because there is new knowledge to be gained
+8:30 But why, some say, the moon? Why choose this as our goal?
+8:40 And they may well ask why climb the highest mountain?
+8:52 We choose to go to the moon.
+9:02 We choose to go to the moon in this decade and do the other things,
+9:08 not because they are easy, but because they are hard
+17:20 Space is there, and we're going to climb it`;
+let cues=[],vid=SID,player,ready=false,offset=0,pending=null;
+const fmt=s=>{s=Math.max(0,Math.floor(s));const h=s/3600|0,m=s/60%60|0,x=String(s%60).padStart(2,'0');return h?`${h}:${String(m).padStart(2,'0')}:${x}`:`${m}:${x}`};
+const norm=s=>s.toLowerCase().replace(/['’]/g,'').match(/[\p{L}\p{N}]+/gu)||[];
+
+function parse(raw){
+  const out=[];let cur=null;
+  for(let l of raw.replace(/\r/g,'').split('\n')){
+    l=l.trim();
+    const m=l.match(/^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,]\d+)?/);
+    if(m){
+      cur={t:(+m[1]||0)*3600+ +m[2]*60+ +m[3],text:''};out.push(cur);
+      l=l.slice(m[0].length).replace(/^\s*-->\s*[\d:.,]+.*$/,'')
+        .replace(/^\d+ (hour|minute|second)s?(, \d+ (minute|second)s?)*/,'').trim();
+    }
+    if(cur&&l&&!/^\d+$/.test(l))cur.text+=(cur.text?' ':'')+l.replace(/<[^>]+>/g,'');
+  }
+  return out.filter(c=>c.text);
+}
+// one-typo tolerance for words of 4+ letters
+function near(a,b){
+  if(a===b)return true;
+  if(a.length<4||Math.abs(a.length-b.length)>1)return false;
+  let i=0;while(a[i]===b[i])i++;
+  return a.slice(i+1)===b.slice(i+1)||a.slice(i+1)===b.slice(i)||a.slice(i)===b.slice(i+1);
+}
+function find(q){
+  const w=norm(q);if(!w.length)return[];
+  const words=cues.flatMap((c,i)=>norm(c.text).map(v=>({v,i}))), best=new Map;
+  const add=(i,s)=>{if(!(best.get(i)>=s))best.set(i,s)};
+  // phrases, including ones that run across two lines
+  for(let p=0;p+w.length<=words.length;p++){
+    let exact=0,ok=true;
+    for(let k=0;k<w.length;k++){const v=words[p+k].v;if(v===w[k])exact++;else if(!near(w[k],v)){ok=false;break}}
+    if(ok)add(words[p].i,2+exact/w.length);
+  }
+  // otherwise, lines sharing most of the words
+  if(w.length>1)cues.forEach((c,i)=>{const t=norm(c.text),s=w.filter(a=>t.some(b=>near(a,b))).length/w.length;if(s>=.6)add(i,s)});
+  return[...best].sort((a,b)=>b[1]-a[1]||a[0]-b[0]).slice(0,30);
+}
+function render(rows,w=[]){
+  $('list').replaceChildren(...rows.map(i=>{
+    const c=cues[i],li=document.createElement('li'),btn=document.createElement('button'),t=document.createElement('b'),s=document.createElement('span');
+    t.textContent=fmt(c.t+offset);
+    for(const part of c.text.split(/([\p{L}\p{N}'’]+)/u)){
+      const n=norm(part)[0];
+      if(n&&w.some(a=>near(a,n))){const m=document.createElement('mark');m.textContent=part;s.append(m)}else s.append(part);
+    }
+    btn.append(t,s);btn.onclick=()=>{jump(c.t);document.querySelector('.now')?.classList.remove('now');btn.classList.add('now')};
+    li.append(btn);return li;
+  }));
+}
+function jump(t){
+  const at=Math.max(0,t+offset);
+  if(!ready){pending=at;say('Player is still loading. It will start at '+fmt(at));return}
+  player.seekTo(at,true);player.playVideo();
+}
+function search(q){
+  $('q').value=q;
+  if(!cues.length){say('No transcript yet. Add one under “Add or replace transcript”.');$('tbox').open=true;return}
+  const r=find(q);
+  if(!r.length){render([]);say(`No matches found for “${q}”. Try fewer words.`);return}
+  render(r.map(x=>x[0]),norm(q));
+  say(`${r.length} match${r.length>1?'es':''} for “${q}”`);
+  if($('auto').checked)$('list').querySelector('button').click();
+}
+function setCues(c,note){cues=c;offset=0;$('off').textContent='';$('note').textContent=note;render(c.map((_,i)=>i))}
+function show(id){
+  vid=id;pending=null;
+  if(ready)player.cueVideoById(id);
+}
+async function load(){
+  const s=$('url').value.trim(),m=s.match(/(?:v=|youtu\.be\/|shorts\/|embed\/|live\/)([\w-]{11})/)||s.match(/^([\w-]{11})$/);
+  if(!m){say('That isn’t a YouTube link. Paste one like https://youtu.be/…');return}
+  show(m[1]);setCues([],'');$('text').value='';say('Looking for captions…');
+  const id=m[1];
+  try{
+    const r=await fetch('api/transcript?v='+id);if(!r.ok)throw 0;
+    const data=await r.json();if(id!==vid)return;
+    setCues(data.map(d=>({t:d.start,text:d.text})),'Captions fetched from YouTube.');say('Ready. Tap the mic.');
+  }catch{
+    if(id!==vid)return;
+    $('tbox').open=true;say('Couldn’t fetch captions automatically. Paste the transcript below.');
+  }
+}
+function sample(){
+  show(SID);$('url').value='https://youtu.be/'+SID;
+  setCues(parse(SAMPLE),'Sample: JFK’s 1962 Rice speech (excerpts). Times are estimates; use ±5s if a jump lands early or late.');
+  say('Ready. Try saying “choose to go to the moon”.');
+}
+window.onYouTubeIframeAPIReady=()=>{
+  const first=vid;
+  player=new YT.Player('player',{videoId:first,playerVars:{playsinline:1,rel:0},events:{
+    onReady(){ready=true;if(vid!==first)player.cueVideoById(vid);if(pending!=null){player.seekTo(pending,true);player.playVideo()}},
+    onError(e){say([101,150].includes(e.data)?'This video’s owner blocks embedding. Try another.':e.data===153?'YouTube refused this page. Open it from a web address, not as a local file.':'This video can’t be played (error '+e.data+').')}
+  }});
+};
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec=null;
+const ERR={'not-allowed':'Microphone blocked. Allow it in your browser’s site settings, or type instead.','service-not-allowed':'Voice search is off. On iPhone, turn on Siri and Dictation, or type instead.','no-speech':'I didn’t hear anything. Tap and try again.','audio-capture':'No microphone found. Type instead.',network:'Speech service unreachable. Check your connection, or type instead.'};
+$('mic').onclick=()=>{
+  if(rec){rec.stop();return}
+  if(!SR){say('This browser has no voice recognition. Use Chrome, Edge or Safari, or type below.');return}
+  if(ready)player.pauseVideo();
+  rec=new SR;rec.lang=navigator.language||'en-US';rec.interimResults=true;
+  rec.onresult=e=>{const r=e.results[e.results.length-1],t=r[0].transcript.trim();if(r.isFinal)search(t);else say('Hearing: '+t)};
+  rec.onerror=e=>say(ERR[e.error]||'Voice search stopped. Try again.');
+  rec.onend=()=>{rec=null;$('mic').classList.remove('on');$('mic').textContent='🎤 Tap and speak';if($('status').textContent==='Listening...')say('Nothing heard. Tap and try again.')};
+  try{rec.start();$('mic').classList.add('on');$('mic').textContent='Stop listening';say('Listening...')}catch{rec=null;say('Couldn’t start the mic. Try again.')}
+};
+$('load').onclick=load;$('sample').onclick=sample;
+$('go').onclick=()=>search($('q').value);
+$('q').onkeydown=e=>{if(e.key==='Enter')search($('q').value)};
+$('url').onkeydown=e=>{if(e.key==='Enter')load()};
+function use(raw){const c=parse(raw);if(!c.length){say('No timestamps found. Each line needs a time such as 1:23.');return}setCues(c,'Using your transcript.');$('tbox').open=false;say(c.length+' lines loaded.')}
+$('use').onclick=()=>use($('text').value);
+$('file').onchange=async e=>{const f=e.target.files[0];if(f)use(await f.text())};
+document.querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{offset+=+b.dataset.o;$('off').textContent=(offset>0?'+':'')+offset+'s';render(cues.map((_,i)=>i))});
+sample();
+if(location.protocol==='file:')say('Opened as a file: the video and mic may not work. Host this page or run server.py.');
+</script>
+<script src="https://www.youtube.com/iframe_api"></script>
+</body></html>
